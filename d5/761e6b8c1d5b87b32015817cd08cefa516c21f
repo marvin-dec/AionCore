@@ -1,0 +1,21 @@
+.github/workflows/build-manual.yml
+  s_50275f7bdc3ac1::t_79db3fa732cd29 105-108
+.github/workflows/release.yml
+  s_50275f7bdc3ac1::t_53fdffa8461db4 101-104
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "d5761e6b8c1d5b87b32015817cd08cefa516c21f",
+  "prompts": {},
+  "sessions": {
+    "s_50275f7bdc3ac1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4d2a0b5d-d24b-404a-828e-da1ef4889ae4",
+        "model": "unknown"
+      },
+      "human_author": "MarvinZhang <zhangq95@chinatelecom.cn>"
+    }
+  }
+}
