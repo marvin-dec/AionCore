@@ -98,6 +98,10 @@ jobs:
           toolchain: "1.95.0"
           targets: ${{ matrix.target }}
 
+      - name: Ensure cross-compilation target is installed (macOS)
+        if: runner.os == 'macOS'
+        run: rustup target add ${{ matrix.target }}
+
       - name: Fix MSVC linker (remove Git's link.exe)
         if: runner.os == 'Windows'
         shell: pwsh
