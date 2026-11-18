@@ -123,7 +123,10 @@ pub fn parse_acp_mcp_capabilities(response: &serde_json::Value) -> AcpMcpCapabil
 
     let http = bool_field(caps, "http");
     let sse = bool_field(caps, "sse");
-    let stdio = bool_field(caps, "stdio") || http || sse;
+    // stdio is the baseline transport in ACP — always available unless the
+    // agent explicitly sets it to false. Some agents (e.g. StarCLI) omit the
+    // field entirely while still supporting stdio MCP via session/new.
+    let stdio = !caps.get("stdio").is_some_and(|v| v == false) || http || sse;
 
     AcpMcpCapabilities { stdio, http, sse }
 }
