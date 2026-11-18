@@ -1,0 +1,19 @@
+crates/aionui-mcp/src/session_injection.rs
+  s_50275f7bdc3ac1::t_bf04c2454cebf2 126-129
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "a5a931c16f8e6474c135f56f2a4b6f8e59734593",
+  "prompts": {},
+  "sessions": {
+    "s_50275f7bdc3ac1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4d2a0b5d-d24b-404a-828e-da1ef4889ae4",
+        "model": "unknown"
+      },
+      "human_author": "MarvinZhang <zhangq95@chinatelecom.cn>"
+    }
+  }
+}
