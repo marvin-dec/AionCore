@@ -1,0 +1,19 @@
+crates/aionui-ai-agent/src/factory/acp_assembler.rs
+  s_50275f7bdc3ac1::t_87bf0b1b9b7ee9 43-46
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "9820a74dc70c1dacabd482209a1d775299f095c0",
+  "prompts": {},
+  "sessions": {
+    "s_50275f7bdc3ac1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4d2a0b5d-d24b-404a-828e-da1ef4889ae4",
+        "model": "unknown"
+      },
+      "human_author": "MarvinZhang <zhangq95@chinatelecom.cn>"
+    }
+  }
+}
