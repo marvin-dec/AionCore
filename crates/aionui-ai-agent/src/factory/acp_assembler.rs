@@ -40,11 +40,10 @@ impl AcpSessionParams {
     /// Build a `NewSessionRequest` using the pre-computed MCP servers.
     pub fn new_session_request(&self) -> NewSessionRequest {
         let req = NewSessionRequest::new(&self.workspace.path);
-        if self.mcp_servers.is_empty() {
-            req
-        } else {
-            req.mcp_servers(self.mcp_servers.clone())
-        }
+        // Always include mcpServers (even when empty): opencode v2 requires
+        // the field to be present; v1 treated it as optional but also accepted
+        // an empty array.
+        req.mcp_servers(self.mcp_servers.clone())
     }
 }
 
