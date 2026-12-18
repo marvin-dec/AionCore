@@ -226,6 +226,48 @@ impl AgentTurnExecutionPort for StartedThenFailedTurnPort {
     }
 }
 
+/// Like `ErrorBeforeStartTurnPort`, but the turn reaches `on_started` before
+/// failing, so every attempt lands in the `turn_failed` arm (not
+/// `turn_start_failed`).
+#[derive(Default)]
+struct StartedAlwaysFailedTurnPort {
+    requests: Arc<Mutex<Vec<AgentTurnRequest>>>,
+}
+
+impl StartedAlwaysFailedTurnPort {
+    fn requests(&self) -> Arc<Mutex<Vec<AgentTurnRequest>>> {
+        self.requests.clone()
+    }
+}
+
+#[async_trait]
+impl AgentTurnExecutionPort for StartedAlwaysFailedTurnPort {
+    async fn run_agent_turn(&self, request: AgentTurnRequest) -> Result<AgentTurnOutcome, AgentTurnExecutionError> {
+        let attempt = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(request.clone());
+            requests.len()
+        };
+        let turn_id = format!("turn-started-failed-{attempt}");
+        if let Some(on_started) = request.on_started.as_ref() {
+            on_started(AgentTurnStarted {
+                team_run_id: request.team_run_id.clone(),
+                slot_id: request.slot_id.clone(),
+                role: request.role.clone(),
+                conversation_id: request.conversation_id.clone(),
+                turn_id: turn_id.clone(),
+            })
+            .await;
+        }
+        Ok(AgentTurnOutcome {
+            conversation_id: request.conversation_id,
+            turn_id,
+            status: AgentTurnStatus::Failed,
+            runtime: None,
+        })
+    }
+}
+
 struct BlockingStartTurnPort {
     claimed_tx: Mutex<Option<oneshot::Sender<()>>>,
     release_rx: Mutex<Option<oneshot::Receiver<()>>>,
@@ -1797,6 +1839,35 @@ async fn start_failure_preserves_unread_and_retries_successfully() {
 async fn repeated_start_failure_stops_after_three_attempts_and_marks_slot_error() {
     let broadcaster = Arc::new(RecordingBroadcaster::new());
     let turn_port = Arc::new(ErrorBeforeStartTurnPort::new(usize::MAX));
+    let requests = turn_port.requests();
+    let session =
+        setup_session_with_runtime_ports(turn_port, Arc::new(NoopCancellationPort), broadcaster.clone()).await;
+
+    session
+        .send_message("user input to team", None)
+        .await
+        .expect("send_message must succeed");
+
+    wait_for_turn_request_count(&requests, 3).await;
+    wait_for_unread_count(&session, "lead-1", 0).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(requests.lock().unwrap().len(), 3, "delivery must not retry forever");
+    assert_eq!(
+        session.scheduler().get_status("lead-1").await.unwrap(),
+        aionui_team::TeammateStatus::Error
+    );
+
+    session.stop();
+}
+
+/// The exhaustion contract of the `turn_failed` arm: a started turn that keeps
+/// failing burns the delivery retry budget and must park the slot in Error —
+/// and that Error must survive the common-tail finalize_scheduler_turn
+/// (mark_idle), which would otherwise erase it back to Idle.
+#[tokio::test]
+async fn repeated_started_turn_failure_marks_slot_error_after_finalize() {
+    let broadcaster = Arc::new(RecordingBroadcaster::new());
+    let turn_port = Arc::new(StartedAlwaysFailedTurnPort::default());
     let requests = turn_port.requests();
     let session =
         setup_session_with_runtime_ports(turn_port, Arc::new(NoopCancellationPort), broadcaster.clone()).await;

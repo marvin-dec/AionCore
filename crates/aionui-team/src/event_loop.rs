@@ -364,40 +364,46 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         }
     };
 
-    let (terminal_status, terminal_team_run_ids) = if ctx.session.work_coordinator().is_batch_cancelled(&batch) {
-        if watchdog_armed {
-            ctx.scheduler.clear_wake_timeout(&ctx.slot_id);
-        }
-        let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
-        (None, batch.team_run_ids.clone())
-    } else if outcome.status.is_success() {
-        let completion = ctx.session.work_coordinator().complete_batch_with_ack(&batch);
-        if completion.commit_result == CommitResult::Committed {
-            mark_message_ids_read(ctx, &batch, &completion.ack_message_ids).await;
-        }
-        (
-            (completion.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Completed),
-            completion.team_run_ids,
-        )
-    } else {
-        let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_failed");
-        finalize_failed_delivery(ctx, &batch, &failure).await;
-        // Same exhaustion split as the turn_start_failed arm: the failed run's
-        // accounting lives on the team run (TeamRunStatus::Failed below), not
-        // on the slot. Only a spent retry budget (slot paused, lead notified)
-        // parks the slot in Error; an ordinary failed turn leaves it Idle so
-        // finalize_turn / mark_idle re-opens it for the next batch.
-        let status = if failure.exhausted_message_ids.is_empty() {
-            TeammateStatus::Idle
+    // `pending_slot_status` defers the exhausted-delivery Error past the common
+    // tail below: finalize_scheduler_turn runs mark_idle, which unconditionally
+    // writes Idle — an Error set inside the arms would be erased. Same
+    // finalize-first/status-after ordering as the turn_start_failed arm.
+    let (terminal_status, terminal_team_run_ids, pending_slot_status) =
+        if ctx.session.work_coordinator().is_batch_cancelled(&batch) {
+            if watchdog_armed {
+                ctx.scheduler.clear_wake_timeout(&ctx.slot_id);
+            }
+            let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
+            (None, batch.team_run_ids.clone(), None)
+        } else if outcome.status.is_success() {
+            let completion = ctx.session.work_coordinator().complete_batch_with_ack(&batch);
+            if completion.commit_result == CommitResult::Committed {
+                mark_message_ids_read(ctx, &batch, &completion.ack_message_ids).await;
+            }
+            (
+                (completion.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Completed),
+                completion.team_run_ids,
+                None,
+            )
         } else {
-            TeammateStatus::Error
+            let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_failed");
+            finalize_failed_delivery(ctx, &batch, &failure).await;
+            // Same exhaustion split as the turn_start_failed arm: the failed run's
+            // accounting lives on the team run (TeamRunStatus::Failed below), not
+            // on the slot. Only a spent retry budget (slot paused, lead notified)
+            // parks the slot in Error; an ordinary failed turn leaves it Idle so
+            // finalize_turn / mark_idle re-opens it for the next batch.
+            let slot_status = if failure.exhausted_message_ids.is_empty() {
+                TeammateStatus::Idle
+            } else {
+                TeammateStatus::Error
+            };
+            (
+                (failure.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Failed),
+                batch.team_run_ids.clone(),
+                Some(slot_status),
+            )
         };
-        let _ = ctx.scheduler.set_status(&ctx.slot_id, status).await;
-        (
-            (failure.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Failed),
-            batch.team_run_ids.clone(),
-        )
-    };
     if let Some(status) = terminal_status {
         let emitter = ctx.session.team_event_emitter();
         for team_run_id in &terminal_team_run_ids {
@@ -422,6 +428,10 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         ctx.scheduler.clear_wake_timeout(&ctx.slot_id);
     }
     finalize_scheduler_turn(ctx).await;
+    // Applied after finalize_scheduler_turn so mark_idle cannot erase it.
+    if let Some(status) = pending_slot_status {
+        let _ = ctx.scheduler.set_status(&ctx.slot_id, status).await;
+    }
     ExecuteResult::ContinueDraining
 }
 
