@@ -13,11 +13,11 @@ use aionui_conversation::{
 use aionui_db::models::{AgentMetadataRow, MessageRow};
 use aionui_db::{IAgentMetadataRepository, IConversationRepository};
 use aionui_team::{
-    AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
-    AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort, SlashCatalogSource, SlashCommandRecognition,
-    TeamConversationBindingLookup, TeamConversationCreateRequest, TeamConversationCreateResult,
-    TeamConversationLookupPort, TeamConversationModelFacts, TeamConversationProvisioningPort, TeamError,
-    TeamMcpSnapshotResolution, TeamProjectionMessageStore,
+    AgentStreamSubscriber, AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort,
+    AgentTurnOutcome, AgentTurnRequest, AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort, SlashCatalogSource,
+    SlashCommandRecognition, TeamConversationBindingLookup, TeamConversationCreateRequest,
+    TeamConversationCreateResult, TeamConversationLookupPort, TeamConversationModelFacts,
+    TeamConversationProvisioningPort, TeamError, TeamMcpSnapshotResolution, TeamProjectionMessageStore,
 };
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
@@ -141,6 +141,14 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
             },
             runtime: Some(outcome.runtime),
         })
+    }
+
+    /// Live stream events for the wake-timeout watchdog. The worker task for a
+    /// team conversation broadcasts every agent frame; `get_task` returns None
+    /// only in the pre-registration window (cold start), where arming the
+    /// watchdog for that one turn is simply skipped.
+    fn subscribe_turn_events(&self, conversation_id: &str) -> Option<AgentStreamSubscriber> {
+        self.task_manager.get_task(conversation_id).map(|task| task.subscribe())
     }
 }
 

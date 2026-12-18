@@ -16,7 +16,7 @@ use crate::registry::CatalogSender;
 use crate::shared_kernel::{ConfigKey, ConfigValue, ModeId, ModelId, SessionId as DomainSessionId};
 use crate::types::SendMessageData;
 use agent_client_protocol::schema::v1::{
-    AvailableCommand, CancelNotification, ExtRequest, ExtResponse, SessionConfigOptionCategory, SessionId,
+    AvailableCommand, CancelNotification, ExtRequest, SessionConfigOptionCategory, SessionId,
     SessionNotification, SetSessionConfigOptionRequest, SetSessionModeRequest, UsageUpdate,
 };
 use aionui_api_types::{
@@ -1280,9 +1280,11 @@ impl AcpAgentManager {
             .map_err(|e| AgentError::Internal(format!("Failed to serialize ext params: {e}")))?;
 
         let req = ExtRequest::new(method, Arc::from(raw_params));
-        let resp = self.protocol.ext_request(req).await.map_err(|e| {
-            AgentError::Internal(format!("ACP ext_request failed: {e}"))
-        })?;
+        let resp = self
+            .protocol
+            .ext_request(req)
+            .await
+            .map_err(|e| AgentError::Internal(format!("ACP ext_request failed: {e}")))?;
 
         // ExtResponse 内部是 Arc<RawValue>，反序列化为 Value 返回
         let value: Value = serde_json::from_str(resp.0.get())

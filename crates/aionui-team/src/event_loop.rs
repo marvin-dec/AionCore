@@ -194,6 +194,14 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     ctx.session.mirror_unread_to_conversation(&input).await;
     let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Working).await;
 
+    // Wake-timeout watchdog (W4 wiring): arm before the turn starts and clear
+    // on every terminal path below, so a turn whose stream goes silent longer
+    // than WAKE_TIMEOUT_MS recovers the slot instead of wedging it in Working
+    // forever (internals.md known bug #2). Arming is skipped when the port
+    // cannot hand us a live stream subscription (cold-start pre-registration
+    // window) — that turn simply runs unwatched, matching today's behavior.
+    let watchdog_armed = arm_turn_watchdog(ctx, &input.conversation_id);
+
     let files = input
         .unread
         .iter()
@@ -298,11 +306,17 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     let outcome = match ctx.turn_port.run_agent_turn(request).await {
         Ok(outcome) => outcome,
         Err(error) if !started_seen.load(Ordering::SeqCst) && is_retryable_start_skip(&error) => {
+            if watchdog_armed {
+                ctx.scheduler.clear_wake_timeout(&ctx.slot_id);
+            }
             ctx.session.work_coordinator().retry_start(&batch, "already_running");
             let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
             return ExecuteResult::WaitForSignal;
         }
         Err(error) => {
+            if watchdog_armed {
+                ctx.scheduler.clear_wake_timeout(&ctx.slot_id);
+            }
             if ctx.session.work_coordinator().is_batch_cancelled(&batch) {
                 // The turn never reached `mark_started`, so neither the interrupting
                 // caller (it had no turn_id) nor the late-start callback claimed this
@@ -338,6 +352,9 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     };
 
     let (terminal_status, terminal_team_run_ids) = if ctx.session.work_coordinator().is_batch_cancelled(&batch) {
+        if watchdog_armed {
+            ctx.scheduler.clear_wake_timeout(&ctx.slot_id);
+        }
         let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
         (None, batch.team_run_ids.clone())
     } else if outcome.status.is_success() {
@@ -378,8 +395,81 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         }
     }
 
+    if watchdog_armed {
+        ctx.scheduler.clear_wake_timeout(&ctx.slot_id);
+    }
     finalize_scheduler_turn(ctx).await;
     ExecuteResult::ContinueDraining
+}
+
+/// Arm the per-turn inactivity watchdog for this slot.
+///
+/// Returns `true` when the watchdog is armed (and callers must clear it on
+/// every terminal path), `false` when no live stream subscription was
+/// available and the turn runs unwatched — identical to the pre-watchdog
+/// behavior.
+///
+/// The timeout handler mirrors the shape `handle_inactivity_timeout` was
+/// designed for (PR #99): recover the slot locally, and when the caller is a
+/// teammate, hand the lead's slot id back so the lead is re-woken to react
+/// (e.g. reassign the work). A lead that wedges is cleaned up locally; there
+/// is no higher authority to notify and it must not self-wake.
+#[allow(clippy::too_many_lines)]
+fn arm_turn_watchdog(ctx: &AgentLoopContext, conversation_id: &str) -> bool {
+    let Some(stream_rx) = ctx.turn_port.subscribe_turn_events(conversation_id) else {
+        debug!(
+            team_id = %ctx.team_id,
+            slot_id = %ctx.slot_id,
+            "turn watchdog not armed: no live stream subscription"
+        );
+        return false;
+    };
+
+    let scheduler = ctx.scheduler.clone();
+    let session = ctx.session.clone();
+    let team_id = ctx.team_id.clone();
+    let timed_slot_id = ctx.slot_id.clone();
+    let on_timeout: crate::scheduler::WakeTimeoutHandler = Arc::new(move |slot_id: String| {
+        let scheduler = scheduler.clone();
+        let session = session.clone();
+        let team_id = team_id.clone();
+        let timed_slot_id = timed_slot_id.clone();
+        Box::pin(async move {
+            match scheduler.handle_inactivity_timeout(&slot_id).await {
+                Ok(Some(lead_slot_id)) => {
+                    warn!(
+                        team_id = %team_id,
+                        slot_id = %slot_id,
+                        lead_slot_id = %lead_slot_id,
+                        "team agent turn exceeded inactivity window; slot recovered, waking lead"
+                    );
+                    session.event_loops().notify(&lead_slot_id);
+                }
+                Ok(None) => {
+                    warn!(
+                        team_id = %team_id,
+                        slot_id = %slot_id,
+                        "team agent turn exceeded inactivity window; slot recovered (lead or no lead to wake)"
+                    );
+                }
+                Err(error) => {
+                    // Unknown slot (already removed) is the expected race when
+                    // the turn settles at the same moment the deadline fires —
+                    // clear_wake_timeout and removal both raced the timer.
+                    warn!(
+                        team_id = %team_id,
+                        slot_id = %slot_id,
+                        error = %error,
+                        "team inactivity-timeout recovery failed"
+                    );
+                    let _ = timed_slot_id;
+                }
+            }
+        })
+    });
+
+    ctx.scheduler.arm_wake_timeout(&ctx.slot_id, stream_rx, on_timeout);
+    true
 }
 
 async fn finalize_scheduler_turn(ctx: &AgentLoopContext) {
@@ -484,5 +574,281 @@ mod registry_lifecycle_tests {
         drop(lifecycle);
         done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         thread.join().unwrap();
+    }
+}
+#[cfg(test)]
+mod watchdog_wiring_tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Weak};
+    use std::time::Duration;
+
+    use tokio::sync::broadcast;
+
+    use aionui_ai_agent::protocol::events::AgentStreamEvent;
+    use aionui_api_types::WebSocketMessage;
+    use aionui_realtime::EventBroadcaster;
+
+    use super::{AgentLoopContext, arm_turn_watchdog};
+    use crate::message_projection::TeamProjectionMessageStore;
+    use crate::ports::{
+        AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
+        AgentTurnStatus,
+    };
+    use crate::session::TeamSession;
+    use crate::test_utils::MockTeamRepo;
+    use crate::types::{Team, TeamAgent, TeammateRole, TeammateStatus};
+
+    /// Turn port exposing a controllable live stream, as the production
+    /// adapter does via `task_manager.get_task().subscribe()`.
+    struct StreamingTurnPort {
+        event_tx: broadcast::Sender<AgentStreamEvent>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for StreamingTurnPort {
+        async fn run_agent_turn(
+            &self,
+            _request: AgentTurnRequest,
+        ) -> Result<AgentTurnOutcome, AgentTurnExecutionError> {
+            Ok(AgentTurnOutcome {
+                conversation_id: "conv-wdt".into(),
+                turn_id: "turn-wdt".into(),
+                status: AgentTurnStatus::Completed,
+                runtime: None,
+            })
+        }
+
+        fn subscribe_turn_events(&self, _conversation_id: &str) -> Option<broadcast::Receiver<AgentStreamEvent>> {
+            Some(self.event_tx.subscribe())
+        }
+    }
+
+    /// Port without a live subscription (cold-start window): inherits the
+    /// trait default, which returns None.
+    struct ColdTurnPort;
+
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for ColdTurnPort {
+        async fn run_agent_turn(
+            &self,
+            _request: AgentTurnRequest,
+        ) -> Result<AgentTurnOutcome, AgentTurnExecutionError> {
+            Ok(AgentTurnOutcome {
+                conversation_id: "conv-cold".into(),
+                turn_id: "turn-cold".into(),
+                status: AgentTurnStatus::Completed,
+                runtime: None,
+            })
+        }
+    }
+
+    struct NullBroadcaster;
+    impl EventBroadcaster for NullBroadcaster {
+        fn broadcast(&self, _msg: WebSocketMessage<serde_json::Value>) {}
+    }
+
+    struct NoopCancellationPort;
+
+    #[async_trait::async_trait]
+    impl AgentTurnCancellationPort for NoopCancellationPort {
+        async fn cancel_agent_turn(
+            &self,
+            _user_id: &str,
+            _conversation_id: &str,
+            _turn_id: &str,
+        ) -> Result<(), AgentTurnExecutionError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct NoopProjectionStore;
+
+    #[async_trait::async_trait]
+    impl TeamProjectionMessageStore for NoopProjectionStore {
+        fn mint_message_id(&self) -> String {
+            "msg-test".into()
+        }
+
+        async fn find_projected_message(
+            &self,
+            _conversation_id: &str,
+            _msg_id: &str,
+            _msg_type: &str,
+        ) -> Result<Option<aionui_db::models::MessageRow>, crate::error::TeamError> {
+            Ok(None)
+        }
+
+        async fn insert_projected_message(
+            &self,
+            _row: &aionui_db::models::MessageRow,
+        ) -> Result<(), crate::error::TeamError> {
+            Ok(())
+        }
+    }
+
+    /// Empty stub task manager — mirrors session.rs's `empty_task_manager`
+    /// shape; team tests never spawn real agent processes.
+    struct StubTaskManager;
+
+    #[async_trait::async_trait]
+    impl aionui_ai_agent::IWorkerTaskManager for StubTaskManager {
+        fn get_task(&self, _conversation_id: &str) -> Option<aionui_ai_agent::agent_task::AgentInstance> {
+            None
+        }
+
+        async fn get_or_build_task(
+            &self,
+            _conversation_id: &str,
+            _options: aionui_ai_agent::types::BuildTaskOptions,
+        ) -> Result<aionui_ai_agent::agent_task::AgentInstance, aionui_ai_agent::error::AgentError> {
+            Err(aionui_ai_agent::error::AgentError::Internal(
+                "stub task manager cannot build tasks".into(),
+            ))
+        }
+
+        fn kill(
+            &self,
+            _conversation_id: &str,
+            _reason: Option<aionui_common::AgentKillReason>,
+        ) -> Result<(), aionui_ai_agent::error::AgentError> {
+            Ok(())
+        }
+
+        fn kill_and_wait(
+            &self,
+            _conversation_id: &str,
+            _reason: Option<aionui_common::AgentKillReason>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+            Box::pin(std::future::ready(()))
+        }
+
+        async fn clear(&self) {}
+
+        fn active_count(&self) -> usize {
+            0
+        }
+
+        fn collect_idle(&self, _idle_threshold_ms: i64) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    fn make_team() -> Team {
+        // The same two-slot shape session.rs tests use, so `worker-1` is a
+        // scheduler-registered slot and `lead-1` exists for wake routing.
+        Team {
+            id: "t1".into(),
+            name: "watchdog-test".into(),
+            workspace: "/tmp/watchdog-test".into(),
+            agents: vec![
+                TeamAgent {
+                    slot_id: "lead-1".into(),
+                    name: "Lead".into(),
+                    role: TeammateRole::Lead,
+                    conversation_id: "c1".into(),
+                    backend: "acp".into(),
+                    model: "claude".into(),
+                    assistant_id: None,
+                    status: None,
+                    conversation_type: None,
+                    cli_path: None,
+                },
+                TeamAgent {
+                    slot_id: "worker-1".into(),
+                    name: "Worker".into(),
+                    role: TeammateRole::Teammate,
+                    conversation_id: "c2".into(),
+                    backend: "acp".into(),
+                    model: "claude".into(),
+                    assistant_id: None,
+                    status: None,
+                    conversation_type: None,
+                    cli_path: None,
+                },
+            ],
+            lead_agent_id: Some("lead-1".into()),
+            created_at: 1000,
+            updated_at: 1000,
+        }
+    }
+
+    async fn start_session_with_port(turn_port: Arc<dyn AgentTurnExecutionPort>) -> Arc<TeamSession> {
+        let repo: Arc<dyn aionui_db::ITeamRepository> = Arc::new(MockTeamRepo::new());
+        let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(NullBroadcaster);
+        let projection_store: Arc<dyn TeamProjectionMessageStore> = Arc::new(NoopProjectionStore);
+        Arc::new(
+            TeamSession::start(
+                make_team(),
+                repo,
+                broadcaster,
+                Arc::new(PathBuf::from("/tmp/aioncore-test")),
+                Arc::new(StubTaskManager),
+                turn_port,
+                Arc::new(NoopCancellationPort),
+                projection_store,
+                "user-test".into(),
+                Weak::new(),
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    fn loop_context(session: &Arc<TeamSession>) -> AgentLoopContext {
+        AgentLoopContext {
+            team_id: session.team_id().to_owned(),
+            slot_id: "worker-1".to_owned(),
+            user_id: session.user_id().to_owned(),
+            session: session.clone(),
+            scheduler: session.scheduler().clone(),
+            mailbox: session.mailbox().clone(),
+            turn_port: session.turn_port().clone(),
+            registry: session.event_loops().clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn watchdog_not_armed_without_live_stream() {
+        let session = start_session_with_port(Arc::new(ColdTurnPort)).await;
+        let ctx = loop_context(&session);
+        assert!(!arm_turn_watchdog(&ctx, "conv-cold"));
+    }
+
+    #[tokio::test]
+    async fn watchdog_armed_and_cleared_around_a_turn() {
+        let (event_tx, _rx) = broadcast::channel(16);
+        let session = start_session_with_port(Arc::new(StreamingTurnPort { event_tx })).await;
+        let ctx = loop_context(&session);
+
+        assert!(arm_turn_watchdog(&ctx, "conv-wdt"));
+        // Every terminal path in execute_and_finalize clears the timer;
+        // simulating the normal-terminal clear here.
+        ctx.scheduler.clear_wake_timeout(&ctx.slot_id);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watchdog_times_out_on_silence_and_recovers_slot() {
+        let (event_tx, _rx) = broadcast::channel(16);
+        let session = start_session_with_port(Arc::new(StreamingTurnPort { event_tx })).await;
+        let ctx = loop_context(&session);
+        let scheduler = ctx.scheduler.clone();
+
+        assert!(arm_turn_watchdog(&ctx, "conv-wdt"));
+        // Let the spawned watchdog task reach its sleep before advancing the
+        // paused clock (same discipline as scheduler::tests).
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        // Silence: advancing paused time past WAKE_TIMEOUT_MS fires the
+        // handler, which recovers worker-1 (Error status, wake lock released)
+        // and hands the lead's slot id back for the wake.
+        tokio::time::advance(Duration::from_millis(crate::scheduler::WAKE_TIMEOUT_MS + 1_000)).await;
+        // Let the fired handler run to completion.
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(scheduler.get_status("worker-1").await.unwrap(), TeammateStatus::Error);
     }
 }

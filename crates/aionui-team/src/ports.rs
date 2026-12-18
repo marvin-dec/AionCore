@@ -3,6 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use aionui_ai_agent::protocol::events::AgentStreamEvent;
 use aionui_api_types::{ConversationRuntimeSummary, TeamRunTargetRole};
 use aionui_common::ResolvedBackendCapabilities;
 use async_trait::async_trait;
@@ -243,7 +244,23 @@ pub enum AgentTurnExecutionError {
 #[async_trait]
 pub trait AgentTurnExecutionPort: Send + Sync {
     async fn run_agent_turn(&self, request: AgentTurnRequest) -> Result<AgentTurnOutcome, AgentTurnExecutionError>;
+
+    /// Subscribe to the live agent-stream events for a conversation, used by
+    /// the wake-timeout watchdog to detect a turn that stopped producing
+    /// output. `None` when no running task exists for the conversation — the
+    /// caller simply skips arming the watchdog for that turn (turns can run
+    /// before the agent task is registered, e.g. a cold start).
+    fn subscribe_turn_events(&self, _conversation_id: &str) -> Option<AgentStreamSubscriber> {
+        None
+    }
 }
+
+/// A live subscription to one agent conversation's stream events.
+///
+/// Thin wrapper so `aionui-team` does not depend on the concrete
+/// `AgentInstance` type; the adapter layer converts whatever the worker
+/// runtime exposes into the shared `AgentStreamEvent` channel.
+pub type AgentStreamSubscriber = tokio::sync::broadcast::Receiver<AgentStreamEvent>;
 
 #[async_trait]
 pub trait AgentTurnCancellationPort: Send + Sync {

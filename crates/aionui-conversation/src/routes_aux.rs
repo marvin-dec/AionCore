@@ -124,11 +124,7 @@ async fn ext_method(
     let Json(req) = body.map_err(ApiError::from)?;
 
     // 校验用户拥有该会话
-    let conv = state
-        .service
-        .get(&user.id, &id)
-        .await
-        .map_err(ApiError::from)?;
+    let conv = state.service.get(&user.id, &id).await.map_err(ApiError::from)?;
 
     // 获取会话绑定的 Agent 实例
     let instance = state
