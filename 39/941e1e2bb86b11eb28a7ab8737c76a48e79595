@@ -1,0 +1,23 @@
+crates/aionui-team/src/event_loop.rs
+  s_50275f7bdc3ac1::t_0bd5f1889bf772 385-389
+  s_50275f7bdc3ac1::t_a60571e341b0cf 357-359
+  s_50275f7bdc3ac1::t_d8c246cef597b6 349-356
+  s_50275f7bdc3ac1::t_ed0c73b7df8707 360-362
+  s_50275f7bdc3ac1::t_7a91c597de1d0a 390-392
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "39941e1e2bb86b11eb28a7ab8737c76a48e79595",
+  "prompts": {},
+  "sessions": {
+    "s_50275f7bdc3ac1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4d2a0b5d-d24b-404a-828e-da1ef4889ae4",
+        "model": "glm-5.3"
+      },
+      "human_author": null
+    }
+  }
+}
