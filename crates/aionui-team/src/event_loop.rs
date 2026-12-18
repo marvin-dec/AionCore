@@ -346,7 +346,20 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
             );
             let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_start_failed");
             finalize_failed_delivery(ctx, &batch, &failure).await;
-            let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
+            // finalize FIRST: finalize_turn runs mark_idle, which unconditionally
+            // writes Idle — any Error set before it would be erased. The status
+            // decision comes after, so an exhausted delivery (retry budget
+            // spent, slot paused, lead notified) — the one turn-level outcome
+            // that legitimately parks the slot in Error, pinned by
+            // repeated_start_failure_stops_after_three_attempts — survives,
+            // while mid-retry failures settle on Idle and stay serviceable.
+            finalize_scheduler_turn(ctx).await;
+            let status = if failure.exhausted_message_ids.is_empty() {
+                TeammateStatus::Idle
+            } else {
+                TeammateStatus::Error
+            };
+            let _ = ctx.scheduler.set_status(&ctx.slot_id, status).await;
             return ExecuteResult::ContinueDraining;
         }
     };
@@ -369,7 +382,17 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     } else {
         let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_failed");
         finalize_failed_delivery(ctx, &batch, &failure).await;
-        let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
+        // Same exhaustion split as the turn_start_failed arm: the failed run's
+        // accounting lives on the team run (TeamRunStatus::Failed below), not
+        // on the slot. Only a spent retry budget (slot paused, lead notified)
+        // parks the slot in Error; an ordinary failed turn leaves it Idle so
+        // finalize_turn / mark_idle re-opens it for the next batch.
+        let status = if failure.exhausted_message_ids.is_empty() {
+            TeammateStatus::Idle
+        } else {
+            TeammateStatus::Error
+        };
+        let _ = ctx.scheduler.set_status(&ctx.slot_id, status).await;
         (
             (failure.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Failed),
             batch.team_run_ids.clone(),
