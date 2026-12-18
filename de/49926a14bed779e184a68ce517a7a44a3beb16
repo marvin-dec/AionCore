@@ -1,0 +1,24 @@
+crates/aionui-team/src/event_loop.rs
+  s_50275f7bdc3ac1::t_927d5f30087ab1 350-357,359-361
+  s_50275f7bdc3ac1::t_d8465bda757470 366-371
+  s_50275f7bdc3ac1::t_e8592d6b8d4ef9 430
+  s_50275f7bdc3ac1::t_241e8cfb985f5f 395-398,402
+crates/aionui-team/tests/e2e_team_flow.rs
+  s_50275f7bdc3ac1::t_ee2d5777d37891 2008-2010
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "de49926a14bed779e184a68ce517a7a44a3beb16",
+  "prompts": {},
+  "sessions": {
+    "s_50275f7bdc3ac1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4d2a0b5d-d24b-404a-828e-da1ef4889ae4",
+        "model": "glm-5.3"
+      },
+      "human_author": "MarvinZhang <zhangq95@chinatelecom.cn>"
+    }
+  }
+}
