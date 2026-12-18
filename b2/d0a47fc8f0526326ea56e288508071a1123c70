@@ -1,0 +1,19 @@
+crates/aionui-team/src/ports.rs
+  s_50275f7bdc3ac1::t_6921101127fbee 6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "b2d0a47fc8f0526326ea56e288508071a1123c70",
+  "prompts": {},
+  "sessions": {
+    "s_50275f7bdc3ac1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4d2a0b5d-d24b-404a-828e-da1ef4889ae4",
+        "model": "glm-5.3"
+      },
+      "human_author": null
+    }
+  }
+}
