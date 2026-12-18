@@ -347,27 +347,28 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
             let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_start_failed");
             finalize_failed_delivery(ctx, &batch, &failure).await;
             // finalize FIRST: finalize_turn runs mark_idle, which unconditionally
-            // writes Idle — any Error set before it would be erased. The status
-            // decision comes after, so an exhausted delivery (retry budget
-            // spent, slot paused, lead notified) — the one turn-level outcome
-            // that legitimately parks the slot in Error, pinned by
-            // repeated_start_failure_stops_after_three_attempts — survives,
-            // while mid-retry failures settle on Idle and stay serviceable.
+            // writes Idle — any Error set before it would be erased. Only the
+            // exhausted delivery (retry budget spent, slot paused, lead
+            // notified) — the one turn-level outcome that legitimately parks
+            // the slot in Error, pinned by
+            // repeated_start_failure_stops_after_three_attempts — needs to be
+            // re-applied after finalization; a mid-retry failure keeps the
+            // Idle mark_idle already wrote, so we do not duplicate the status
+            // write and broadcast.
             finalize_scheduler_turn(ctx).await;
-            let status = if failure.exhausted_message_ids.is_empty() {
-                TeammateStatus::Idle
-            } else {
-                TeammateStatus::Error
-            };
-            let _ = ctx.scheduler.set_status(&ctx.slot_id, status).await;
+            if !failure.exhausted_message_ids.is_empty() {
+                let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
+            }
             return ExecuteResult::ContinueDraining;
         }
     };
 
-    // `pending_slot_status` defers the exhausted-delivery Error past the common
-    // tail below: finalize_scheduler_turn runs mark_idle, which unconditionally
-    // writes Idle — an Error set inside the arms would be erased. Same
-    // finalize-first/status-after ordering as the turn_start_failed arm.
+    // Only a spent delivery retry budget parks the slot in Error; that write
+    // must survive the common tail below, where finalize_scheduler_turn runs
+    // mark_idle (an unconditional Idle write that would erase it). An ordinary
+    // failed turn needs nothing — mark_idle's Idle already stands, so no
+    // duplicate status write/broadcast. Same finalize-first/status-after
+    // ordering as the turn_start_failed arm.
     let (terminal_status, terminal_team_run_ids, pending_slot_status) =
         if ctx.session.work_coordinator().is_batch_cancelled(&batch) {
             if watchdog_armed {
@@ -391,17 +392,14 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
             // Same exhaustion split as the turn_start_failed arm: the failed run's
             // accounting lives on the team run (TeamRunStatus::Failed below), not
             // on the slot. Only a spent retry budget (slot paused, lead notified)
-            // parks the slot in Error; an ordinary failed turn leaves it Idle so
-            // finalize_turn / mark_idle re-opens it for the next batch.
-            let slot_status = if failure.exhausted_message_ids.is_empty() {
-                TeammateStatus::Idle
-            } else {
-                TeammateStatus::Error
-            };
+            // parks the slot in Error via `pending_slot_status` below; an ordinary
+            // failed turn keeps the Idle that the common-tail mark_idle writes,
+            // which re-opens the slot for the next batch.
+            let pending = (!failure.exhausted_message_ids.is_empty()).then_some(TeammateStatus::Error);
             (
                 (failure.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Failed),
                 batch.team_run_ids.clone(),
-                Some(slot_status),
+                pending,
             )
         };
     if let Some(status) = terminal_status {
@@ -429,6 +427,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     }
     finalize_scheduler_turn(ctx).await;
     // Applied after finalize_scheduler_turn so mark_idle cannot erase it.
+    // Only ever Some(Error) — Idle outcomes need no second write.
     if let Some(status) = pending_slot_status {
         let _ = ctx.scheduler.set_status(&ctx.slot_id, status).await;
     }

@@ -545,11 +545,14 @@ impl TeamSession {
         // `on_agent_finish` remains callable for aionrs resume and test scenarios.
         // `begin_finalize` dedup prevents double finalization.
 
+        let wake_target = self.scheduler.finalize_turn(&slot_id).await?;
+
+        // finalize_turn runs mark_idle, which unconditionally writes Idle — set
+        // the Error AFTER it so the failure status survives (pinned by
+        // s10_error_finish_sets_agent_status_to_error).
         if is_error {
             self.scheduler.set_status(&slot_id, TeammateStatus::Error).await?;
         }
-
-        let wake_target = self.scheduler.finalize_turn(&slot_id).await?;
 
         // Clear the dedup window unconditionally once finalize has run.
         self.scheduler.clear_finalized_turn(conversation_id);

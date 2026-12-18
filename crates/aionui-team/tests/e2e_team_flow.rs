@@ -2005,13 +2005,10 @@ async fn s9d_late_child_start_after_team_cancel_is_cancelled_without_reviving_ru
 
 /// Scenario 10: on_agent_finish with is_error=true must preserve Error status.
 ///
-/// Bug (task #5 related): Currently `on_agent_finish` sets status to Error,
-/// then calls `finalize_turn` → `mark_idle`, which overwrites Error with Idle.
-/// The correct behavior: Error status should be preserved (not overwritten by
-/// mark_idle). This test is #[ignore] until the Error-status-preservation fix
-/// is merged into fix/team-communication-bugs.
+/// Bug (task #5 related): `on_agent_finish` used to set status to Error before
+/// calling `finalize_turn` → `mark_idle`, which overwrote Error with Idle.
+/// Fixed by applying the Error status AFTER finalize_turn.
 #[tokio::test]
-#[ignore = "Bug: mark_idle overwrites Error status with Idle (fix pending in fix/team-communication-bugs)"]
 async fn s10_error_finish_sets_agent_status_to_error() {
     let (session, _tm, _repo, _sent) = setup_session().await;
 
